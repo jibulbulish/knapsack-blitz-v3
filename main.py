@@ -33,6 +33,17 @@ v3 vs v2 (same solver, less overhead):
   * two fewer imports (itertools, operator): import cost does not net
     out against the null-entry control, and nothing in the hot path
     needs them any more.
+
+v3-rev1 vs v3 (same solver, same answers, less overhead):
+  * group_by_weight: top-k per weight via heapq.nlargest when k is
+    small vs the bucket (f08 ~2x faster there), full sort otherwise;
+    heapq is imported lazily so only grouping runs pay for it.
+  * solve2 takes grouped=True from main()'s grouping path, so the
+    idempotent weight-grouping pass is not run twice (f08).
+  * method-cost arithmetic inlined into solve2 (no _costs() call).
+  * solve_case filters with a comprehension, then totals in one pass.
+  * main()'s all-fit check sums the weights first (weights >= 1, so
+    tw <= W already implies every item fits) and drops the max() pass.
 """
 
 import os
@@ -161,8 +172,15 @@ def group_by_weight(it, W):
             if vs:
                 k = W // w
                 if len(vs) > k:
-                    vs.sort(reverse=True)
-                    del vs[k:]
+                    if k * 4 <= len(vs):
+                        # Small k, large bucket: top-k selection beats a
+                        # full sort (f08: ~2x faster here).  Lazy import:
+                        # only runs that group pay the heapq import.
+                        from heapq import nlargest
+                        vs = nlargest(k, vs)
+                    else:
+                        vs.sort(reverse=True)
+                        del vs[k:]
                 out += [(w, v) for v in vs]
                 tw += w * len(vs)
                 tv += sum(vs)
@@ -310,22 +328,13 @@ def peg_fix(it, W, tw, tv):
     return cur, cap, off, ctw, ctv
 
 
-def _costs(n, W, tw, tv):
-    bc = tv.bit_length() + 1
-    cb = (W + 1) * bc
-    cc = n * cb / 30.0 if cb <= 4000000 else INF
-    bv = tw.bit_length() + 3
-    vb = (tv + 1) * bv
-    vc = n * vb / 30.0 if vb <= 4000000 else INF
-    mc = (1 << (n // 2 + 1)) * 30.0 if n <= 34 else INF
-    return cc, vc, mc
-
-
-def solve2(it, W, tw, tv):
+def solve2(it, W, tw, tv, grouped=False):
     if tw <= W:
         return tv
     n = len(it)
-    if n > 3 * W and W <= 100000:
+    # Skip the weight-grouping pass when the caller already grouped
+    # (grouping is idempotent, so re-running it only costs time).
+    if not grouped and n > 3 * W and W <= 100000:
         it, tw, tv = group_by_weight(it, W)
         n = len(it)
         if tw <= W:
@@ -345,7 +354,15 @@ def solve2(it, W, tw, tv):
         n = len(it)
         if tw <= W:
             return off + tv
-    cc, vc, mc = _costs(n, W, tw, tv)
+    # Method choice, inlined here (was a _costs() call): same arithmetic,
+    # one fewer call per case, which matters on the 1.500 tiny cases.
+    bc = tv.bit_length() + 1
+    cb = (W + 1) * bc
+    cc = n * cb / 30.0 if cb <= 4000000 else INF
+    bv = tw.bit_length() + 3
+    vb = (tv + 1) * bv
+    vc = n * vb / 30.0 if vb <= 4000000 else INF
+    mc = (1 << (n // 2 + 1)) * 30.0 if n <= 34 else INF
     if cc <= vc and cc <= mc and cc < INF:
         return off + dp_cap(it, W, tv)
     if vc <= mc and vc < INF:
@@ -356,16 +373,16 @@ def solve2(it, W, tw, tv):
 
 
 def solve_case(items, W):
-    us = []
-    tw = 0
-    tv = 0
-    for w, v in items:
-        if w <= W and v > 0:
-            us.append((w, v))
-            tw += w
-            tv += v
+    # Filter with a comprehension (faster than the append loop), then
+    # total the usable weights/values in one plain pass.
+    us = [(w, v) for w, v in items if w <= W and v > 0]
     if not us:
         return 0
+    tw = 0
+    tv = 0
+    for w, v in us:
+        tw += w
+        tv += v
     return solve2(us, W, tw, tv)
 
 
@@ -408,14 +425,15 @@ def main():
             if not it:
                 out.append('0')
                 continue
-            out.append(str(tv if tw <= W else solve2(it, W, tw, tv)))
+            out.append(str(tv if tw <= W else solve2(it, W, tw, tv, True)))
             continue
-        if max(ws) <= W:
-            tw = sum(ws)
-            tv = sum(vs)
-            if tw <= W:
-                out.append(str(tv))
-                continue
+        # All-fit check without the max() pass: weights are >= 1
+        # (RULES.txt), so tw <= W already implies every weight fits.
+        # sum(vs) is only computed on the all-fit path now.
+        tw = sum(ws)
+        if tw <= W:
+            out.append(str(sum(vs)))
+            continue
         it = []
         tw = 0
         tv = 0
